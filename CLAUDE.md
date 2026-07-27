@@ -5,10 +5,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Stack
 
 - **Shell**: Tauri 2 desktop app, mobile entry point is wired (`#[cfg_attr(mobile, tauri::mobile_entry_point)]` in `src-tauri/src/lib.rs`).
-- **Frontend**: Vue 3 (`^3.5.13`) with `<script setup lang="ts">` SFCs, TypeScript `~5.6.2` (strict), Vite `^6.0.3`.
-- **Backend**: Rust 2021, crate `office_tool_lib` with `staticlib` / `cdylib` / `rlib` outputs (desktop + mobile reuse the same `run()`).
+- **Frontend**: Vue 3 (`^3.5.13`) with `<script setup lang="ts">` SFCs, TypeScript `~5.6.2` (strict), Vite `^6.0.3`. **UI: Element Plus `^2.14.3`** (full import via `app.use(ElementPlus)` in `src/main.ts`; CSS imported from `element-plus/dist/index.css`). All `el-*` components are available globally; no icons package installed yet — buttons use text labels only.
+- **Backend**: Rust 2021, crate `office_tool_lib` with `staticlib` / `cdylib` / `rlib` outputs (desktop + mobile reuse the same `run()`). xlsx parsing uses `calamine = "0.36.0"` from a `Vec<u8>` reader (no path on disk needed; bytes come over IPC).
 - **Package manager**: pnpm (`pnpm-lock.yaml` present, no `packageManager` field pinned).
-- **No router, no state store, no UI library, no lint/format/test tooling** are wired yet — the repo is the stock `create-tauri-app` template plus the project name.
+- **No router, no state store, no lint/format/test tooling** are wired yet.
 
 ## Common commands
 
@@ -29,10 +29,11 @@ Dev server is pinned to **port 1420** with `strictPort: true` (`vite.config.ts`)
 
 ## Frontend layout
 
-Today the entire UI lives in 4 files under `src/`:
+The UI lives in `src/`:
 
-- `src/main.ts` — entry. `createApp(App).mount("#app")`; no plugins, no router, no Pinia.
-- `src/App.vue` — the only real component; currently the demo greet form.
+- `src/main.ts` — entry. `createApp(App).use(ElementPlus).mount("#app")`; imports `element-plus/dist/index.css`. No router, no Pinia.
+- `src/App.vue` — thin shell that mounts `<XlsxPreview />`. Holds only global CSS reset (font, body margin, prefers-color-scheme dark).
+- `src/components/XlsxPreview.vue` — the real feature component: `<el-upload>` file picker (`:auto-upload="false"`) → readonly `<el-input>` for the basename → `<el-button>` 预览 → reads the file as `ArrayBuffer`, sends `number[]` to `invoke("read_xlsx", { bytes })`, renders one `<el-tab-pane>` per sheet with an `<el-table>`. Uses `ElMessage` for warnings/errors.
 - `src/assets/` — component-local assets (imported by Vite).
 - `src/vite-env.d.ts` — Vite + `*.vue` module shim.
 
@@ -43,20 +44,28 @@ TypeScript is strict with `noUnusedLocals`, `noUnusedParameters`, and `noFallthr
 ## Backend layout
 
 - `src-tauri/src/main.rs` — thin shim; calls `office_tool_lib::run()`.
-- `src-tauri/src/lib.rs` — all app logic: commands, plugin registration, `tauri::Builder`. Mobile reuses this same `run()`.
-- `src-tauri/tauri.conf.json` — bundle id `com.ren.office-tool`, dev URL `http://localhost:1420`, frontend dist `../dist`, window 800×600, CSP currently `null`.
-- `src-tauri/capabilities/default.json` — Tauri 2 capability file listing allowed permissions per window. Currently grants `core:default` and `opener:default`.
+- `src-tauri/src/lib.rs` — all app logic: the `read_xlsx` command, `SheetData`/`XlsxData` serde structs, the `cell_to_string` helper for every `calamine::Data` variant, plugin registration, `tauri::Builder`. Mobile reuses this same `run()`.
+- `src-tauri/tauri.conf.json` — bundle id `com.ren.office-tool`, dev URL `http://localhost:1420`, frontend dist `../dist`, window 800×600 (cramped for xlsx grids — likely follow-up to bump), CSP currently `null`.
+- `src-tauri/capabilities/default.json` — Tauri 2 capability file listing allowed permissions per window. Grants `core:default`, `opener:default`, `fs:default`. **No `dialog:default`** — file selection happens via the webview `<input type="file">` inside `<el-upload>`, and bytes cross IPC natively under `core:default`.
 - `src-tauri/build.rs` — `tauri_build::build()`.
 
-No `tauri::Builder::manage(...)`, no `emit`, no async commands — fully stateless today.
+No `tauri::Builder::manage(...)`, no `emit`, no async commands — fully stateless today (state lives in the frontend's Vue refs).
 
 ## IPC surface
 
 Exactly one command is wired:
 
-- `greet(name: &str) -> String` in `src-tauri/src/lib.rs`, registered via `tauri::generate_handler![greet]`. Called from `src/App.vue` with `invoke("greet", { name })` (imported as `invoke` from `@tauri-apps/api/core`).
+- `read_xlsx(bytes: Vec<u8>) -> Result<XlsxData, String>` in `src-tauri/src/lib.rs`, registered via `tauri::generate_handler![read_xlsx]`. Called from `src/components/XlsxPreview.vue` with `invoke("read_xlsx", { bytes })` (imported as `invoke` from `@tauri-apps/api/core`).
+  - **Why bytes, not a path**: Tauri 2's webview `File` object (from `<input type="file">`) does not expose `.path`. Sending the raw bytes lets `<el-upload>` be the picker UI without needing `tauri-plugin-dialog`.
+  - **Response shape** (TS view):
+    ```ts
+    interface SheetData { name: string; headers: string[]; rows: string[][] }
+    interface XlsxData { sheets: SheetData[] }
+    ```
+  - **Convention**: row 0 of each sheet is treated as `headers`; every cell (Int / Float / String / Bool / DateTime / DateTimeIso / DurationIso / Error / Empty) is stringified by `cell_to_string` in `lib.rs` — the frontend never sees a typed `Data` enum.
+  - **Errors**: backend returns `Err(String)`; the frontend catches and shows via `ElMessage.error`.
 
-The only plugin currently registered is `tauri-plugin-opener` (frontend package `@tauri-apps/plugin-opener`, v2). Its `opener:default` permission is granted in `capabilities/default.json`.
+Plugins currently registered: `tauri-plugin-opener` (frontend package `@tauri-apps/plugin-opener`, v2) and `tauri-plugin-fs` (frontend package `@tauri-apps/plugin-fs`, v2). Their `opener:default` and `fs:default` permissions are granted in `capabilities/default.json`. `tauri-plugin-fs` is registered but currently unused by any code — keep it for future file ops.
 
 ## Adding to either side
 
