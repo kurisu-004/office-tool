@@ -1,9 +1,7 @@
-<script setup lang="ts">
-import XlsxPreview from "./components/XlsxPreview.vue";
-</script>
+<script setup lang="ts"></script>
 
 <template>
-  <XlsxPreview />
+  <router-view />
 </template>
 
 <style>
@@ -12,7 +10,7 @@ import XlsxPreview from "./components/XlsxPreview.vue";
   font-size: 16px;
   line-height: 24px;
   font-weight: 400;
-  color-scheme: light dark;
+  color-scheme: light;
   color: #0f0f0f;
   background-color: #f6f6f6;
   font-synthesis: none;
@@ -26,10 +24,6 @@ body {
   margin: 0;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    color: #f6f6f6;
-    background-color: #2f2f2f;
-  }
-}
+/* Element Plus dark mode is opt-in via the .dark class on <html>; we never
+   add it, so the app stays in light mode regardless of OS preference. */
 </style>
