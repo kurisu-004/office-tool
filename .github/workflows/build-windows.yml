@@ -25,8 +25,8 @@ jobs:
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
 
-      - name: 安装前端依赖（允许 esbuild postinstall）
-        run: pnpm install --allow-build esbuild
+      - name: 安装前端依赖
+        run: pnpm install
 
       - name: 构建并打包 Tauri (Windows) 并创建草稿 Release
         uses: tauri-apps/tauri-action@v1
