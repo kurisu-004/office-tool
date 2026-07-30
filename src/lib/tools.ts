@@ -1,7 +1,8 @@
 import type { Component } from "vue";
-import { Document, Picture } from "@element-plus/icons-vue";
+import { Document, Picture, User } from "@element-plus/icons-vue";
 import XlsxPreview from "../components/XlsxPreview.vue";
 import DrawingRename from "../components/DrawingRename.vue";
+import AliasMapping from "../components/AliasMapping.vue";
 
 export interface ToolEntry {
   id: string;
@@ -14,6 +15,7 @@ export interface ToolEntry {
 const ICON_MAP: Record<string, Component> = {
   Document,
   Picture,
+  User,
 };
 
 export function resolveIcon(name: string): Component {
@@ -36,5 +38,12 @@ export const tools: readonly ToolEntry[] = Object.freeze([
     iconName: "Picture",
     route: "/tools/drawing-rename",
     component: DrawingRename,
+  },
+  {
+    id: "alias-mapping",
+    name: "马甲映射",
+    iconName: "User",
+    route: "/tools/alias-mapping",
+    component: AliasMapping,
   },
 ]);

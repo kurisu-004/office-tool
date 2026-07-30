@@ -1,5 +1,7 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 
+mod alias;
+
 use calamine::{Data, Reader};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -810,7 +812,12 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             read_xlsx,
             plan_rename,
-            execute_rename
+            execute_rename,
+            alias::load_alias_mapping,
+            alias::save_alias_mapping,
+            alias::replace_aliases,
+            alias::export_alias_mapping,
+            alias::import_alias_mapping
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
