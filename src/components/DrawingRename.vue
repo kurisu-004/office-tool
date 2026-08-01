@@ -17,6 +17,7 @@ interface RenameMapping {
 }
 
 interface DrawingPlan {
+  xlsxFiles: string[];
   xlsxFile: string;
   sourceDir: string;
   zips: string[];
@@ -55,6 +56,9 @@ const plan = ref<DrawingPlan | null>(null);
 const report = ref<RenameReport | null>(null);
 const planning = ref(false);
 const executing = ref(false);
+const removeSpaces = ref(true);
+const xlsxCandidates = ref<string[]>([]);
+const selectedXlsx = ref<string>("");
 
 const canPlan = computed(() => sourceDir.value !== "" && !planning.value);
 const canExecute = computed(
@@ -72,10 +76,37 @@ async function pickDir() {
       sourceDir.value = result;
       plan.value = null;
       report.value = null;
+      await loadXlsxCandidates();
     }
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     ElMessage.error(`打开目录选择器失败: ${msg}`);
+  }
+}
+
+async function loadXlsxCandidates() {
+  if (!sourceDir.value) {
+    xlsxCandidates.value = [];
+    selectedXlsx.value = "";
+    return;
+  }
+  try {
+    const list = await invoke<string[]>("list_xlsx_candidates", {
+      sourceDir: sourceDir.value,
+    });
+    xlsxCandidates.value = list;
+    if (list.length === 1) {
+      selectedXlsx.value = list[0];
+    } else if (list.length > 1 && !list.includes(selectedXlsx.value)) {
+      selectedXlsx.value = list[0];
+    } else if (list.length === 0) {
+      selectedXlsx.value = "";
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    ElMessage.error(`读取目录失败: ${msg}`);
+    xlsxCandidates.value = [];
+    selectedXlsx.value = "";
   }
 }
 
@@ -88,6 +119,8 @@ async function doPlan() {
   try {
     const p = await invoke<DrawingPlan>("plan_rename", {
       sourceDir: sourceDir.value,
+      removeSpaces: removeSpaces.value,
+      selectedXlsx: selectedXlsx.value || null,
     });
     plan.value = p;
     report.value = null;
@@ -176,6 +209,26 @@ const statusLabel = (s: RenameStatus): string =>
           解析
         </el-button>
       </div>
+      <div class="option-row">
+        <el-checkbox v-model="removeSpaces">
+          移除目标文件名中的空格（默认勾选）
+        </el-checkbox>
+      </div>
+      <div v-if="xlsxCandidates.length > 1" class="option-row">
+        <span class="opt-label">选择 xlsx：</span>
+        <el-select
+          v-model="selectedXlsx"
+          placeholder="请选择 xlsx"
+          style="width: 320px"
+        >
+          <el-option
+            v-for="f in xlsxCandidates"
+            :key="f"
+            :label="f"
+            :value="f"
+          />
+        </el-select>
+      </div>
       <template v-if="plan">
         <el-alert
           type="info"
@@ -185,7 +238,7 @@ const statusLabel = (s: RenameStatus): string =>
         >
           <template #title>
             <span>
-              扫描到 1 个 xlsx（{{ plan.xlsxFile }}）和 {{ plan.zips.length }}
+              扫描到 {{ plan.xlsxFiles.length }} 个 xlsx（{{ plan.xlsxFile }}）和 {{ plan.zips.length }}
               个 zip（{{ plan.zips.join("、") }}）
             </span>
           </template>
@@ -346,6 +399,12 @@ const statusLabel = (s: RenameStatus): string =>
 }
 .dir-input {
   flex: 1;
+}
+.option-row {
+  margin-top: 12px;
+}
+.opt-label {
+  margin-right: 8px;
 }
 .info-alert,
 .warn-alert {

@@ -71,6 +71,30 @@ pub struct AliasReplaceReport {
     pub global_error: Option<String>,
 }
 
+// =============================================================================
+// Inspection — return enough info so the frontend can preview every sheet and
+// pick which columns to operate on. `rows` carries the full stringified grid so
+// the original xlsx-preview UI can be reused without an extra round trip.
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetInfo {
+    pub name: String,
+    pub is_hidden: bool,
+    pub row_count: usize,
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub detected_dept_col: Option<usize>,
+    pub detected_applicant_col: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XlsxInspectResult {
+    pub sheets: Vec<SheetInfo>,
+}
+
 impl MappingTable {
     pub fn empty() -> Self {
         Self {
@@ -200,6 +224,94 @@ fn pick_data_sheet<R: Read + std::io::Seek>(
     ))
 }
 
+/// Resolve the (sheet, dept_col, applicant_col) triple from the user's explicit
+/// selections when given, otherwise fall back to the legacy auto-detect path.
+/// `dept_col` / `applicant_col` are 0-based (matching what the frontend sends).
+fn resolve_layout<R: Read + std::io::Seek>(
+    wb: &mut calamine::Xlsx<R>,
+    selected_sheet: Option<&str>,
+    dept_col: Option<usize>,
+    applicant_col: Option<usize>,
+) -> Result<SheetLayout, String> {
+    // Fully explicit: caller picked every variable.
+    if let Some(sheet) = selected_sheet {
+        let names = wb.sheet_names().to_vec();
+        if !names.iter().any(|n| n == sheet) {
+            return Err(format!("指定的工作表不存在: {sheet}"));
+        }
+        let range = wb
+            .worksheet_range(sheet)
+            .map_err(|e| format!("读取 sheet '{sheet}' 失败: {e}"))?;
+        let mut rows = range.rows();
+        let Some(header_row) = rows.next() else {
+            return Err(format!("工作表 '{sheet}' 为空"));
+        };
+        let headers: Vec<String> = header_row.iter().map(cell_to_string).collect();
+        let (d, a) = resolve_columns(&headers, dept_col, applicant_col)?;
+        return Ok(SheetLayout {
+            sheet_name: sheet.to_string(),
+            dept_col: d,
+            applicant_col: a,
+        });
+    }
+
+    // Partial explicit: at least one column index was provided but no sheet.
+    // Pick the first sheet whose header row can accommodate the explicit index
+    // (the remaining column falls back to candidate auto-detection).
+    if dept_col.is_some() || applicant_col.is_some() {
+        let names = wb.sheet_names().to_vec();
+        for name in &names {
+            let range = wb
+                .worksheet_range(name)
+                .map_err(|e| format!("读取 sheet '{name}' 失败: {e}"))?;
+            let mut rows = range.rows();
+            let Some(header_row) = rows.next() else { continue };
+            let headers: Vec<String> = header_row.iter().map(cell_to_string).collect();
+            if let Ok((d, a)) = resolve_columns(&headers, dept_col, applicant_col) {
+                return Ok(SheetLayout {
+                    sheet_name: name.clone(),
+                    dept_col: d,
+                    applicant_col: a,
+                });
+            }
+        }
+        return Err("未找到匹配列的工作表".to_string());
+    }
+
+    // Fully implicit: legacy behavior.
+    pick_data_sheet(wb)
+}
+
+/// Convert 0-based column selections (or None) into 1-based positions suitable
+/// for cell-reference math. Validates that explicit indices fall within the
+/// header row's width; missing indices fall back to the candidate lists.
+fn resolve_columns(
+    headers: &[String],
+    dept_col: Option<usize>,
+    applicant_col: Option<usize>,
+) -> Result<(usize, usize), String> {
+    let n = headers.len();
+    let d = match dept_col {
+        Some(idx) if idx < n => idx + 1,
+        Some(idx) => {
+            return Err(format!("部门列索引 {idx} 超出范围（最多 {n} 列）"));
+        }
+        None => resolve_column(headers, DEPT_HEADERS)
+            .map(|i| i + 1)
+            .ok_or_else(|| "未识别到部门列，请手动指定".to_string())?,
+    };
+    let a = match applicant_col {
+        Some(idx) if idx < n => idx + 1,
+        Some(idx) => {
+            return Err(format!("申请人列索引 {idx} 超出范围（最多 {n} 列）"));
+        }
+        None => resolve_column(headers, APPLICANT_HEADERS)
+            .map(|i| i + 1)
+            .ok_or_else(|| "未识别到申请人列，请手动指定".to_string())?,
+    };
+    Ok((d, a))
+}
+
 fn cell_to_string(c: &Data) -> String {
     match c {
         Data::Empty => String::new(),
@@ -225,7 +337,15 @@ fn cell_to_string(c: &Data) -> String {
 /// * `header_row`: list of header strings (from row 1).
 /// * `rows`: list of `Vec<String>` for every data row (rows 2..=last_row).
 /// * `last_row`: 1-based last row index (0 if the sheet is empty).
-fn read_sheet_strings(xml: &str) -> Result<(Vec<String>, Vec<Vec<String>>, usize), String> {
+///
+/// `shared_strings` translates the `<v>` value of cells with `t="s"` (shared
+/// string table) into the actual user-facing text. Cells with `t="inlineStr"`
+/// embed their text inside `<is><t>` and are read directly. Cells without an
+/// explicit `t` attribute are usually numbers (`t="n"`) and pass through.
+fn read_sheet_strings(
+    xml: &str,
+    shared_strings: &[String],
+) -> Result<(Vec<String>, Vec<Vec<String>>, usize), String> {
     use quick_xml::events::Event;
     use quick_xml::reader::Reader;
 
@@ -237,6 +357,7 @@ fn read_sheet_strings(xml: &str) -> Result<(Vec<String>, Vec<Vec<String>>, usize
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut current_row: Vec<String> = Vec::new();
     let mut current_text: Option<String> = None;
+    let mut current_cell_type: Option<Vec<u8>> = None;
     let mut first_row_seen = false;
     let mut in_v = false;
     let mut in_t = false;
@@ -250,7 +371,18 @@ fn read_sheet_strings(xml: &str) -> Result<(Vec<String>, Vec<Vec<String>>, usize
                 let name = local_name(&e.name());
                 match name.as_slice() {
                     b"row" => current_row.clear(),
-                    b"c" => current_text = None,
+                    b"c" => {
+                        current_text = None;
+                        current_cell_type = e.attributes()
+                            .flatten()
+                            .find_map(|a| {
+                                if a.key.as_ref() == b"t" {
+                                    Some(a.value.into_owned())
+                                } else {
+                                    None
+                                }
+                            });
+                    }
                     b"v" => in_v = true,
                     b"is" => in_is = true,
                     b"t" if in_is => in_t = true,
@@ -279,8 +411,26 @@ fn read_sheet_strings(xml: &str) -> Result<(Vec<String>, Vec<Vec<String>>, usize
                     b"t" if in_t => in_t = false,
                     b"is" => in_is = false,
                     b"c" => {
-                        let v = current_text.take().unwrap_or_default();
-                        current_row.push(v);
+                        let raw = current_text.take().unwrap_or_default();
+                        let resolved = match current_cell_type.take().as_deref() {
+                            Some(b"s") => {
+                                // Shared string: <v> holds the index into
+                                // sharedStrings.xml.
+                                match raw.trim().parse::<usize>() {
+                                    Ok(i) if i < shared_strings.len() => {
+                                        shared_strings[i].clone()
+                                    }
+                                    _ => String::new(),
+                                }
+                            }
+                            Some(b"b") => raw, // bool pass-through
+                            Some(b"str") | Some(b"inlineStr") | None => raw,
+                            // Numeric / other types — pass through verbatim;
+                            // numeric cells don't normally carry text but a
+                            // malformed file might.
+                            _ => raw,
+                        };
+                        current_row.push(resolved);
                     }
                     b"row" => {
                         if !first_row_seen {
@@ -300,6 +450,69 @@ fn read_sheet_strings(xml: &str) -> Result<(Vec<String>, Vec<Vec<String>>, usize
         buf.clear();
     }
     Ok((headers, rows, last_row))
+}
+
+/// Parse `xl/sharedStrings.xml` and return one entry per `<si>` element, in
+/// order. The cells in the sheet reference these by index (`<c t="s"><v>23</v>`
+/// → shared_strings[23]). Rich text `<si><r><t>...</t></r>...</si>` is
+/// flattened to the concatenation of its `<t>` text nodes.
+fn read_shared_strings(xml: &str) -> Result<Vec<String>, String> {
+    use quick_xml::events::Event;
+    use quick_xml::reader::Reader;
+
+    let mut reader = Reader::from_str(xml);
+    reader.trim_text(false);
+    let mut buf = Vec::new();
+
+    let mut strings: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_si = false;
+    let mut in_t = false;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(e)) => {
+                let name = local_name(&e.name());
+                match name.as_slice() {
+                    b"si" => {
+                        in_si = true;
+                        current.clear();
+                    }
+                    b"t" if in_si => {
+                        in_t = true;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = local_name(&e.name());
+                match name.as_slice() {
+                    b"si" => {
+                        strings.push(std::mem::take(&mut current));
+                        in_si = false;
+                    }
+                    b"t" if in_t => {
+                        in_t = false;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if in_t {
+                    let bytes = t.into_inner();
+                    let s = std::str::from_utf8(&bytes)
+                        .map_err(|e| format!("shared string text not UTF-8: {e}"))?
+                        .to_string();
+                    current.push_str(&s);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("sharedStrings.xml 解析失败: {e}")),
+        }
+        buf.clear();
+    }
+    Ok(strings)
 }
 
 /// Strip namespace prefix from a quick-xml QName. Returns an owned Vec<u8> so
@@ -325,7 +538,15 @@ fn rewrite_sheet_xml(
     applicant_col: usize,
     _replacements: &HashMap<(String, String), String>,
     normalize_lookup: &HashMap<(String, String), String>,
-) -> Result<(String, Vec<AliasLogRow>, BTreeMap<(String, String), usize>), String> {
+) -> Result<
+    (
+        String,
+        Vec<AliasLogRow>,
+        BTreeMap<(String, String), usize>,
+        RewriteCounts,
+    ),
+    String,
+> {
     let mut log = Vec::new();
     let mut unmapped_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut recognized = 0usize;
@@ -452,14 +673,16 @@ fn rewrite_sheet_xml(
 
     out.push_str("</x:worksheet>");
 
-    SUMMARY.with(|s| {
-        s.borrow_mut().replace(AliasSummary {
+    Ok((
+        out,
+        log,
+        unmapped_counts,
+        RewriteCounts {
             recognized,
             modified,
             unchanged_mapped,
-        });
-    });
-    Ok((out, log, unmapped_counts))
+        },
+    ))
 }
 
 /// Pull everything between the closing `</…:sheetData>` and `</…:worksheet>`
@@ -557,14 +780,10 @@ fn emit_cell(out: &mut String, col: &str, sheet_row: usize, value: &str) {
     }
 }
 
-struct AliasSummary {
+struct RewriteCounts {
     recognized: usize,
     modified: usize,
     unchanged_mapped: usize,
-}
-
-thread_local! {
-    static SUMMARY: std::cell::RefCell<Option<AliasSummary>> = const { std::cell::RefCell::new(None) };
 }
 
 fn _unused_old_helpers() {
@@ -673,6 +892,22 @@ pub fn replace_aliases_impl(
     source_path: String,
     mapping: MappingTable,
 ) -> Result<AliasReplaceReport, String> {
+    compute_replacement(source_path, mapping, None, None, None, true)
+}
+
+/// Shared replacement core used by both the write-to-file path
+/// (`replace_aliases`) and the no-write preview path (`preview_aliases`).
+/// When `write` is false, we still parse the sheet XML, compute the
+/// replacement log and counts, and reserve the output path — but we never
+/// touch the zip on disk.
+pub fn compute_replacement(
+    source_path: String,
+    mapping: MappingTable,
+    selected_sheet: Option<String>,
+    dept_col: Option<usize>,
+    applicant_col: Option<usize>,
+    write: bool,
+) -> Result<AliasReplaceReport, String> {
     let src = PathBuf::from(&source_path);
     if !src.exists() {
         return Err(format!("源文件不存在: {source_path}"));
@@ -688,11 +923,11 @@ pub fn replace_aliases_impl(
 
     let mut entries = read_zip_entries(&src)?;
 
-    // Find the data sheet via calamine. Calamine reads the file from disk so
-    // we open a fresh reader; the entries Vec is independent.
+    // Calamine reads the file from disk so we open a fresh reader; the entries
+    // Vec is independent.
     let cursor = std::io::Cursor::new(fs::read(&src).map_err(|e| format!("读取源文件失败: {e}"))?);
     let mut wb = calamine::Xlsx::new(cursor).map_err(|e| format!("解析 xlsx 失败: {e}"))?;
-    let layout = pick_data_sheet(&mut wb)?;
+    let layout = resolve_layout(&mut wb, selected_sheet.as_deref(), dept_col, applicant_col)?;
     let sheet_rel = find_sheet_xml_path(&src, &layout.sheet_name)?;
 
     let target_xml = String::from_utf8(
@@ -705,7 +940,18 @@ pub fn replace_aliases_impl(
     )
     .map_err(|e| format!("sheet xml 不是 UTF-8: {e}"))?;
 
-    let (headers, rows, _last_row) = read_sheet_strings(&target_xml)?;
+    // sharedStrings.xml is optional; if missing the sheet uses inline strings
+    // only and we pass an empty translation table.
+    let shared_strings: Vec<String> = match entries.iter().find(|e| e.name == "xl/sharedStrings.xml") {
+        Some(s) => {
+            let xml = String::from_utf8(s.data.clone())
+                .map_err(|e| format!("sharedStrings.xml 不是 UTF-8: {e}"))?;
+            read_shared_strings(&xml)?
+        }
+        None => Vec::new(),
+    };
+
+    let (headers, rows, _last_row) = read_sheet_strings(&target_xml, &shared_strings)?;
     let _ = _last_row;
     let normalize_lookup: HashMap<(String, String), String> = mapping
         .entries
@@ -719,7 +965,7 @@ pub fn replace_aliases_impl(
         .filter(|((d, a), _)| !d.is_empty() && !a.is_empty())
         .collect();
 
-    let (new_xml, log, unmapped_counts) = rewrite_sheet_xml(
+    let (new_xml, log, unmapped_counts, counts) = rewrite_sheet_xml(
         &target_xml,
         &headers,
         &rows,
@@ -729,21 +975,16 @@ pub fn replace_aliases_impl(
         &normalize_lookup,
     )?;
 
-    let summary = SUMMARY.with(|s| s.borrow_mut().take()).unwrap_or(AliasSummary {
-        recognized: 0,
-        modified: 0,
-        unchanged_mapped: 0,
-    });
-
-    // Splice the new sheet XML back into the entries.
-    for entry in entries.iter_mut() {
-        if entry.name == sheet_rel {
-            entry.data = new_xml.as_bytes().to_vec();
-            break;
+    if write {
+        // Splice the new sheet XML back into the entries and persist.
+        for entry in entries.iter_mut() {
+            if entry.name == sheet_rel {
+                entry.data = new_xml.as_bytes().to_vec();
+                break;
+            }
         }
+        write_zip_entries(&out, &entries)?;
     }
-
-    write_zip_entries(&out, &entries)?;
 
     let unmapped: Vec<AliasUnmappedEntry> = unmapped_counts
         .into_iter()
@@ -754,21 +995,76 @@ pub fn replace_aliases_impl(
         })
         .collect();
     let total_rows = rows.len();
-    let recognized = summary.recognized;
-    let modified = summary.modified;
-    let unchanged_mapped = summary.unchanged_mapped;
 
     Ok(AliasReplaceReport {
         source_path: source_path.clone(),
         output_path: out.to_string_lossy().into_owned(),
         total_rows,
-        recognized,
-        modified,
-        unchanged_mapped,
+        recognized: counts.recognized,
+        modified: counts.modified,
+        unchanged_mapped: counts.unchanged_mapped,
         log,
         unmapped,
         global_error: None,
     })
+}
+
+/// Inspect the source xlsx and return every sheet's headers, rows, visibility
+/// and auto-detected dept/applicant columns. Used by the frontend to render the
+/// preview grid and offer column selection before any file is written.
+pub fn inspect_xlsx_impl(source_path: String) -> Result<XlsxInspectResult, String> {
+    let src = PathBuf::from(&source_path);
+    if !src.exists() {
+        return Err(format!("源文件不存在: {source_path}"));
+    }
+
+    // Read workbook.xml once to learn each sheet's visibility. Calamine's
+    // visibility API differs across versions, so we parse the state attribute
+    // ourselves — the same approach used by find_sheet_xml_path for r:id.
+    let entries = read_zip_entries(&src)?;
+    let workbook_bytes = entries
+        .iter()
+        .find(|e| e.name == "xl/workbook.xml")
+        .ok_or_else(|| "找不到 xl/workbook.xml".to_string())?;
+    let workbook = std::str::from_utf8(&workbook_bytes.data)
+        .map_err(|e| format!("workbook.xml 不是 UTF-8: {e}"))?;
+    let hidden_map: std::collections::HashMap<String, bool> =
+        parse_workbook_sheets(workbook).into_iter().collect();
+
+    // Calamine reads cell data. Cursor over the file bytes (we just read them
+    // for the zip, but calamine needs an independent reader).
+    let cursor =
+        std::io::Cursor::new(fs::read(&src).map_err(|e| format!("读取源文件失败: {e}"))?);
+    let mut wb = calamine::Xlsx::new(cursor).map_err(|e| format!("解析 xlsx 失败: {e}"))?;
+
+    let mut sheets = Vec::new();
+    for name in wb.sheet_names().to_vec() {
+        let range = wb
+            .worksheet_range(&name)
+            .map_err(|e| format!("读取 sheet '{name}' 失败: {e}"))?;
+        let mut rows_iter = range.rows();
+        let headers: Vec<String> = match rows_iter.next() {
+            Some(r) => r.iter().map(cell_to_string).collect(),
+            None => Vec::new(),
+        };
+        let rows: Vec<Vec<String>> = rows_iter
+            .map(|r| r.iter().map(cell_to_string).collect())
+            .collect();
+        let row_count = rows.len();
+        let detected_dept_col = resolve_column(&headers, DEPT_HEADERS);
+        let detected_applicant_col = resolve_column(&headers, APPLICANT_HEADERS);
+        let is_hidden = hidden_map.get(&name).copied().unwrap_or(false);
+        sheets.push(SheetInfo {
+            name,
+            is_hidden,
+            row_count,
+            headers,
+            rows,
+            detected_dept_col,
+            detected_applicant_col,
+        });
+    }
+    Ok(XlsxInspectResult { sheets })
 }
 
 fn unique_output_path(parent: &Path, stem: &str) -> PathBuf {
@@ -825,6 +1121,80 @@ fn parse_workbook_sheet_rel_id(workbook: &str, sheet_name: &str) -> Option<Strin
     let id_start = tag.find(id_marker)? + id_marker.len();
     let id_end = tag[id_start..].find('"')? + id_start;
     Some(tag[id_start..id_end].to_string())
+}
+
+/// Parse workbook.xml and return each `<sheet>` tag's (name, is_hidden) pair.
+/// Hidden = `state="hidden"` or `state="veryHidden"`. The tag may carry a
+/// namespace prefix (e.g. `<x:sheet>`); we walk past any `<prefix:sheet` form
+/// to identify the local name. Look-alikes like `<sheets>` / `<sheetView>`
+/// are rejected by requiring the local name to be exactly `sheet` followed
+/// by a non-identifier byte.
+fn parse_workbook_sheets(workbook: &str) -> Vec<(String, bool)> {
+    let lower = workbook.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] != b'<' {
+            pos += 1;
+            continue;
+        }
+        // Skip XML declaration / processing instructions: `<?xml ...`.
+        if pos + 1 < bytes.len() && bytes[pos + 1] == b'?' {
+            pos += 1;
+            continue;
+        }
+        // Read identifier chars after `<` (the namespace prefix, if any).
+        let mut name_end = pos + 1;
+        while name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphanumeric()
+                || bytes[name_end] == b'_'
+                || bytes[name_end] == b'-')
+        {
+            name_end += 1;
+        }
+        // If we stopped at `:`, jump past it; otherwise the local name starts
+        // right after `<`.
+        let local_start = if name_end < bytes.len() && bytes[name_end] == b':' {
+            name_end + 1
+        } else {
+            pos + 1
+        };
+        // Local name must be exactly "sheet" followed by a non-identifier byte.
+        let is_sheet = local_start + 5 <= bytes.len()
+            && &bytes[local_start..local_start + 5] == b"sheet"
+            && (local_start + 5 == bytes.len()
+                || !(bytes[local_start + 5].is_ascii_alphanumeric()
+                    || bytes[local_start + 5] == b'_'
+                    || bytes[local_start + 5] == b'-'));
+        if is_sheet {
+            // Find the tag's terminating `>`. xlsx sheet tags have no `>`
+            // inside attribute values, so a plain search is safe here.
+            let tag_end = lower[pos..]
+                .find('>')
+                .map(|i| pos + i)
+                .unwrap_or(bytes.len());
+            let tag = &workbook[pos..=tag_end];
+            let name = extract_attr(tag, "name").unwrap_or_default();
+            let state = extract_attr(tag, "state").map(|s| s.to_ascii_lowercase());
+            let hidden = matches!(state.as_deref(), Some("hidden") | Some("veryhidden"));
+            if !name.is_empty() {
+                out.push((name, hidden));
+            }
+            pos = tag_end + 1;
+        } else {
+            pos += 1;
+        }
+    }
+    out
+}
+
+fn extract_attr(tag: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=\"");
+    let start = tag.find(&needle)?;
+    let after = start + needle.len();
+    let end = tag[after..].find('"')?;
+    Some(tag[after..after + end].to_string())
 }
 
 fn parse_rels_target(rels: &str, rel_id: &str) -> Option<String> {
@@ -934,6 +1304,27 @@ pub fn replace_aliases_for_test(
     replace_aliases_impl(source_path, mapping)
 }
 
+pub fn inspect_xlsx_for_test(source_path: String) -> Result<XlsxInspectResult, String> {
+    inspect_xlsx_impl(source_path)
+}
+
+pub fn preview_aliases_for_test(
+    source_path: String,
+    mapping: MappingTable,
+    selected_sheet: Option<String>,
+    dept_col: Option<usize>,
+    applicant_col: Option<usize>,
+) -> Result<AliasReplaceReport, String> {
+    compute_replacement(
+        source_path,
+        mapping,
+        selected_sheet,
+        dept_col,
+        applicant_col,
+        false,
+    )
+}
+
 pub fn export_alias_mapping_for_test(
     mapping: MappingTable,
     target_path: String,
@@ -969,11 +1360,44 @@ pub fn save_alias_mapping(
 }
 
 #[tauri::command]
+pub fn inspect_xlsx(source_path: String) -> Result<XlsxInspectResult, String> {
+    inspect_xlsx_impl(source_path)
+}
+
+#[tauri::command]
+pub fn preview_aliases(
+    source_path: String,
+    mapping: MappingTable,
+    selected_sheet: Option<String>,
+    dept_col: Option<usize>,
+    applicant_col: Option<usize>,
+) -> Result<AliasReplaceReport, String> {
+    compute_replacement(
+        source_path,
+        mapping,
+        selected_sheet,
+        dept_col,
+        applicant_col,
+        false,
+    )
+}
+
+#[tauri::command]
 pub fn replace_aliases(
     source_path: String,
     mapping: MappingTable,
+    selected_sheet: Option<String>,
+    dept_col: Option<usize>,
+    applicant_col: Option<usize>,
 ) -> Result<AliasReplaceReport, String> {
-    replace_aliases_impl(source_path, mapping)
+    compute_replacement(
+        source_path,
+        mapping,
+        selected_sheet,
+        dept_col,
+        applicant_col,
+        true,
+    )
 }
 
 #[tauri::command]
@@ -1090,13 +1514,13 @@ mod tests {
                 vec!["2", "二厂", "蒋燕梅"],
             ],
         );
-        let (headers, rows, _n) = read_sheet_strings(&xml).unwrap();
+        let (headers, rows, _n) = read_sheet_strings(&xml, &[]).unwrap();
         assert_eq!(headers, vec!["序号", "申请部门", "申请人"]);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], vec!["1", "一厂", "彭自昆"]);
         let mut lookup = HashMap::new();
         lookup.insert(("一厂".to_string(), "彭自昆".to_string()), "张三".to_string());
-        let (new_xml, log, _unmapped) = rewrite_sheet_xml(
+        let (new_xml, log, _unmapped, counts) = rewrite_sheet_xml(
             &xml,
             &headers,
             &rows,
@@ -1107,16 +1531,13 @@ mod tests {
         )
         .unwrap();
         // Re-parse the new XML to verify the change took effect.
-        let (h2, rows2, _) = read_sheet_strings(&new_xml).unwrap();
+        let (h2, rows2, _) = read_sheet_strings(&new_xml, &[]).unwrap();
         assert_eq!(h2, headers);
         assert_eq!(rows2[0][2], "张三");
         assert_eq!(rows2[1][2], "蒋燕梅"); // unmapped
-        let summary = SUMMARY.with(|s| s.borrow_mut().take());
-        assert!(summary.is_some());
-        let s = summary.unwrap();
-        assert_eq!(s.recognized, 2);
-        assert_eq!(s.modified, 1);
-        assert_eq!(s.unchanged_mapped, 0);
+        assert_eq!(counts.recognized, 2);
+        assert_eq!(counts.modified, 1);
+        assert_eq!(counts.unchanged_mapped, 0);
         let modified_log: Vec<_> = log.iter().filter(|r| r.status == "modified").collect();
         assert_eq!(modified_log.len(), 1);
         assert_eq!(modified_log[0].old_name, "彭自昆");
@@ -1138,8 +1559,8 @@ mod tests {
                 vec!["2", "八厂", "彭自昆"],
             ],
         );
-        let (headers, rows, _) = read_sheet_strings(&xml).unwrap();
-        let (_, _, unmapped) = rewrite_sheet_xml(
+        let (headers, rows, _) = read_sheet_strings(&xml, &[]).unwrap();
+        let (_, _, unmapped, _) = rewrite_sheet_xml(
             &xml,
             &headers,
             &rows,
@@ -1166,8 +1587,8 @@ mod tests {
             &["序号", "申请部门", "申请人"],
             &[vec!["1", "一厂", "彭自昆"]],
         );
-        let (headers, rows, _) = read_sheet_strings(&xml).unwrap();
-        let (_, _, _) = rewrite_sheet_xml(
+        let (headers, rows, _) = read_sheet_strings(&xml, &[]).unwrap();
+        let (_, _, _, counts) = rewrite_sheet_xml(
             &xml,
             &headers,
             &rows,
@@ -1177,10 +1598,9 @@ mod tests {
             &lookup,
         )
         .unwrap();
-        let s = SUMMARY.with(|s| s.borrow_mut().take()).unwrap();
-        assert_eq!(s.recognized, 1);
-        assert_eq!(s.modified, 0);
-        assert_eq!(s.unchanged_mapped, 1);
+        assert_eq!(counts.recognized, 1);
+        assert_eq!(counts.modified, 0);
+        assert_eq!(counts.unchanged_mapped, 1);
     }
 
     #[test]
@@ -1198,8 +1618,8 @@ mod tests {
                 vec!["3", "\u{3000}一厂\u{3000}", "彭自昆 "],
             ],
         );
-        let (headers, rows, _) = read_sheet_strings(&xml).unwrap();
-        let (_, _, _) = rewrite_sheet_xml(
+        let (headers, rows, _) = read_sheet_strings(&xml, &[]).unwrap();
+        let (_, _, _, counts) = rewrite_sheet_xml(
             &xml,
             &headers,
             &rows,
@@ -1209,9 +1629,8 @@ mod tests {
             &lookup,
         )
         .unwrap();
-        let s = SUMMARY.with(|s| s.borrow_mut().take()).unwrap();
-        assert_eq!(s.recognized, 3);
-        assert_eq!(s.modified, 3);
+        assert_eq!(counts.recognized, 3);
+        assert_eq!(counts.modified, 3);
     }
 
     #[test]
@@ -1308,8 +1727,8 @@ mod tests {
         let mapping = MappingTable {
             version: 1,
             entries: vec![AliasEntry {
-                dept: "一厂".into(),
-                alias: "蒋燕梅".into(),
+                dept: "镀膜厂".into(),
+                alias: "邵伦杰".into(),
                 real_applicant: "真实申请人".into(),
             }],
             updated_at: "2026-01-01T00:00:00Z".into(),
@@ -1354,12 +1773,12 @@ mod tests {
             // F=col5 (申请部门), G=col6 (申请人)
             let dept = cell_to_string(&row[5]);
             let appl = cell_to_string(&row[6]);
-            if dept == "一厂" && appl == "真实申请人" {
+            if dept == "镀膜厂" && appl == "真实申请人" {
                 found_replaced = true;
                 break;
             }
         }
-        assert!(found_replaced, "expected the 7.28 file to have replaced 蒋燕梅 → 真实申请人 in 一厂");
+        assert!(found_replaced, "expected the 7.28 file to have replaced 邵伦杰 → 真实申请人 in 镀膜厂");
 
         let _ = fs::remove_file(&out);
     }
@@ -1375,7 +1794,7 @@ mod tests {
             version: 1,
             entries: vec![AliasEntry {
                 dept: "七厂".into(),
-                alias: "翁国华".into(),
+                alias: "test".into(),
                 real_applicant: "真实申请人".into(),
             }],
             updated_at: "2026-01-01T00:00:00Z".into(),
@@ -1402,30 +1821,37 @@ mod tests {
                 break;
             }
         }
-        assert!(found, "expected 7.27 file to have replaced 翁国华 → 真实申请人 in 七厂");
+        assert!(found, "expected 7.27 file to have replaced test → 真实申请人 in 七厂");
         let _ = fs::remove_file(&out);
     }
 
     #[test]
     fn no_overwrite_appends_suffix() {
+        // Work on a copy of the fixture inside a temp dir so the test never
+        // races with `replace_real_file_728_preserves_dropdowns`, which also
+        // writes next to the fixture file.
         let src = fixture_path();
         if !src.exists() {
             return;
         }
+        let dir = std::env::temp_dir().join("office-tool-test-no-overwrite");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let local_src = dir.join("fixture.xlsx");
+        fs::copy(&src, &local_src).unwrap();
         let mapping = MappingTable {
             version: 1,
             entries: vec![AliasEntry {
-                dept: "一厂".into(),
-                alias: "蒋燕梅".into(),
+                dept: "镀膜厂".into(),
+                alias: "邵伦杰".into(),
                 real_applicant: "X".into(),
             }],
             updated_at: "2026-01-01T00:00:00Z".into(),
         };
-        let r1 = replace_aliases_for_test(src.to_string_lossy().into_owned(), mapping.clone()).unwrap();
-        let r2 = replace_aliases_for_test(src.to_string_lossy().into_owned(), mapping).unwrap();
+        let r1 = replace_aliases_for_test(local_src.to_string_lossy().into_owned(), mapping.clone()).unwrap();
+        let r2 = replace_aliases_for_test(local_src.to_string_lossy().into_owned(), mapping).unwrap();
         assert_ne!(r1.output_path, r2.output_path);
-        let _ = fs::remove_file(&r1.output_path);
-        let _ = fs::remove_file(&r2.output_path);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1494,5 +1920,213 @@ mod tests {
         assert_eq!(read.len(), 1);
         assert_eq!(read[0].name, "hello.txt");
         assert_eq!(read[0].data, b"world");
+    }
+
+    /// Build a one-sheet xlsx at `path` from inline XML, where the
+    /// workbook.xml tag can carry an arbitrary `state="..."` (default visible).
+    /// Returns nothing — the path is on disk afterwards.
+    fn write_synthetic_xlsx(
+        path: &Path,
+        sheet_name: &str,
+        sheet_state: Option<&str>,
+        sheet_xml: &str,
+    ) {
+        let state_attr = match sheet_state {
+            Some(s) => format!(" state=\"{s}\""),
+            None => String::new(),
+        };
+        let workbook_xml = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<x:sheets><x:sheet name="{sheet_name}"{state_attr} sheetId="1" r:id="rId1"/></x:sheets>
+</x:workbook>"#
+        );
+        let workbook_rels = r#"<?xml version="1.0" encoding="utf-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+        let content_types = r#"<?xml version="1.0" encoding="utf-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#;
+        let root_rels = r#"<?xml version="1.0" encoding="utf-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+        let entries = vec![
+            StoredEntry { name: "[Content_Types].xml".into(), method: zip::CompressionMethod::Deflated, data: content_types.as_bytes().to_vec() },
+            StoredEntry { name: "_rels/.rels".into(), method: zip::CompressionMethod::Deflated, data: root_rels.as_bytes().to_vec() },
+            StoredEntry { name: "xl/workbook.xml".into(), method: zip::CompressionMethod::Deflated, data: workbook_xml.into_bytes() },
+            StoredEntry { name: "xl/_rels/workbook.xml.rels".into(), method: zip::CompressionMethod::Deflated, data: workbook_rels.as_bytes().to_vec() },
+            StoredEntry { name: "xl/worksheets/sheet1.xml".into(), method: zip::CompressionMethod::Deflated, data: sheet_xml.as_bytes().to_vec() },
+        ];
+        write_zip_entries(path, &entries).unwrap();
+    }
+
+    #[test]
+    fn inspect_xlsx_returns_sheets_with_headers_rows_and_detection() {
+        let dir = std::env::temp_dir().join("office-tool-test-inspect-ok");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("ok.xlsx");
+        let sheet_xml = make_sheet_xml(
+            &["序号", "申请部门", "申请人"],
+            &[
+                vec!["1", "一厂", "彭自昆"],
+                vec!["2", "二厂", "蒋燕梅"],
+            ],
+        );
+        write_synthetic_xlsx(&path, "数据", None, &sheet_xml);
+
+        let result = inspect_xlsx_for_test(path.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(result.sheets.len(), 1);
+        let s = &result.sheets[0];
+        assert_eq!(s.name, "数据");
+        assert!(!s.is_hidden);
+        assert_eq!(s.row_count, 2);
+        assert_eq!(s.headers, vec!["序号", "申请部门", "申请人"]);
+        assert_eq!(s.rows, vec![
+            vec!["1", "一厂", "彭自昆"],
+            vec!["2", "二厂", "蒋燕梅"],
+        ]);
+        assert_eq!(s.detected_dept_col, Some(1));
+        assert_eq!(s.detected_applicant_col, Some(2));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_xlsx_detects_hidden_sheet() {
+        let dir = std::env::temp_dir().join("office-tool-test-inspect-hidden");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("hidden.xlsx");
+        let sheet_xml = make_sheet_xml(
+            &["序号", "申请人"],
+            &[vec!["1", "Alice"]],
+        );
+        write_synthetic_xlsx(&path, "隐藏表", Some("hidden"), &sheet_xml);
+
+        let result = inspect_xlsx_for_test(path.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(result.sheets.len(), 1);
+        assert!(result.sheets[0].is_hidden);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_does_not_write_output_file() {
+        let dir = std::env::temp_dir().join("office-tool-test-preview-no-write");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("preview.xlsx");
+        let sheet_xml = make_sheet_xml(
+            &["序号", "申请部门", "申请人"],
+            &[vec!["1", "一厂", "彭自昆"]],
+        );
+        write_synthetic_xlsx(&path, "数据", None, &sheet_xml);
+        let mapping = MappingTable {
+            version: 1,
+            entries: vec![AliasEntry {
+                dept: "一厂".into(),
+                alias: "彭自昆".into(),
+                real_applicant: "张三".into(),
+            }],
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+
+        let report = preview_aliases_for_test(
+            path.to_string_lossy().into_owned(),
+            mapping,
+            Some("数据".to_string()),
+            Some(1),
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(report.recognized, 1);
+        assert_eq!(report.modified, 1);
+        // The output path is reserved but the file must NOT exist on disk.
+        assert!(!PathBuf::from(&report.output_path).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_with_explicit_cols_writes_file() {
+        let dir = std::env::temp_dir().join("office-tool-test-replace-explicit");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("explicit.xlsx");
+        let sheet_xml = make_sheet_xml(
+            &["序号", "申请部门", "申请人"],
+            &[
+                vec!["1", "一厂", "彭自昆"],
+                vec!["2", "一厂", "翁国华"],
+            ],
+        );
+        write_synthetic_xlsx(&path, "数据", None, &sheet_xml);
+        let mapping = MappingTable {
+            version: 1,
+            entries: vec![AliasEntry {
+                dept: "一厂".into(),
+                alias: "彭自昆".into(),
+                real_applicant: "张三".into(),
+            }],
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+
+        let report = compute_replacement(
+            path.to_string_lossy().into_owned(),
+            mapping,
+            Some("数据".to_string()),
+            Some(1),
+            Some(2),
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.modified, 1);
+        assert_eq!(report.unchanged_mapped, 0);
+        let out = PathBuf::from(&report.output_path);
+        assert!(out.exists());
+
+        // Verify the change took effect by re-reading the output.
+        let cursor = std::io::Cursor::new(fs::read(&out).unwrap());
+        let mut wb = calamine::Xlsx::new(cursor).unwrap();
+        let range = wb.worksheet_range("数据").unwrap();
+        let rows: Vec<Vec<String>> = range.rows().map(|r| r.iter().map(cell_to_string).collect()).collect();
+        assert_eq!(rows[1][2], "张三"); // row 1 (data), col 申请人 → 张三
+        assert_eq!(rows[2][2], "翁国华"); // unmapped → kept
+
+        let _ = fs::remove_file(&out);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn out_of_range_col_index_errors() {
+        let dir = std::env::temp_dir().join("office-tool-test-oor");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("oor.xlsx");
+        let sheet_xml = make_sheet_xml(
+            &["序号", "申请部门", "申请人"],
+            &[vec!["1", "一厂", "彭自昆"]],
+        );
+        write_synthetic_xlsx(&path, "数据", None, &sheet_xml);
+        let mapping = MappingTable { version: 1, entries: vec![], updated_at: String::new() };
+
+        let err = preview_aliases_for_test(
+            path.to_string_lossy().into_owned(),
+            mapping,
+            Some("数据".to_string()),
+            Some(99),
+            Some(2),
+        )
+        .unwrap_err();
+        assert!(err.contains("超出范围"), "got: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -815,6 +815,8 @@ pub fn run() {
             execute_rename,
             alias::load_alias_mapping,
             alias::save_alias_mapping,
+            alias::inspect_xlsx,
+            alias::preview_aliases,
             alias::replace_aliases,
             alias::export_alias_mapping,
             alias::import_alias_mapping
